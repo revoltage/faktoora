@@ -6,14 +6,15 @@ export type DetectedFileType =
 
 /**
  * Detect the MIME type of a binary file from its leading magic bytes.
- *
- * Supports PDF, PNG, JPEG and WEBP. Defaults to "application/pdf" when no
- * signature matches so downstream PDF parsers still get a chance to inspect
- * the file (mirrors prior behavior split across invoiceAnalysis and
- * invoiceParsing).
+ * Returns null when no allowed signature matches (strict validation for uploads).
  */
-export function detectFileType(buffer: ArrayBuffer): DetectedFileType {
-  const arr = new Uint8Array(buffer).subarray(0, 12);
+export function detectStrictFileType(
+  buffer: ArrayBuffer,
+): DetectedFileType | null {
+  const arr = new Uint8Array(buffer);
+  if (arr.byteLength < 4) {
+    return null;
+  }
 
   // PDF: %PDF
   if (
@@ -42,6 +43,7 @@ export function detectFileType(buffer: ArrayBuffer): DetectedFileType {
 
   // WEBP: RIFF....WEBP
   if (
+    arr.byteLength >= 12 &&
     arr[0] === 0x52 &&
     arr[1] === 0x49 &&
     arr[2] === 0x46 &&
@@ -54,5 +56,17 @@ export function detectFileType(buffer: ArrayBuffer): DetectedFileType {
     return "image/webp";
   }
 
-  return "application/pdf";
+  return null;
+}
+
+/**
+ * Detect the MIME type of a binary file from its leading magic bytes.
+ *
+ * Supports PDF, PNG, JPEG and WEBP. Defaults to "application/pdf" when no
+ * signature matches so downstream PDF parsers still get a chance to inspect
+ * the file (mirrors prior behavior split across invoiceAnalysis and
+ * invoiceParsing).
+ */
+export function detectFileType(buffer: ArrayBuffer): DetectedFileType {
+  return detectStrictFileType(buffer) ?? "application/pdf";
 }

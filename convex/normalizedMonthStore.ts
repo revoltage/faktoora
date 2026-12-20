@@ -131,7 +131,7 @@ export async function getMonthDataFromNormalized(
   };
 }
 
-function getInvoiceVatStatus(
+export function getInvoiceVatStatus(
   invoice: NormalizedInvoice,
   userVatId?: string,
 ): InvoiceVatStatus {

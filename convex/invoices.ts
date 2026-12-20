@@ -162,6 +162,100 @@ export const getMonthData = query({
   },
 });
 
+export type InsertIncomingInvoiceCoreResult =
+  | {
+      status: "duplicate";
+      duplicateInvoiceId: string;
+      duplicateStorageId: Id<"_storage">;
+    }
+  | {
+      status: "created";
+      invoiceId: string;
+      storageId: Id<"_storage">;
+      isDuplicate: boolean;
+      duplicateOfStorageId: Id<"_storage"> | null;
+    };
+
+export async function insertIncomingInvoiceCore(
+  ctx: MutationCtx,
+  userId: Id<"users">,
+  args: {
+    monthKey: string;
+    storageId: Id<"_storage">;
+    fileName: string;
+    fileHash?: string;
+    rejectDuplicate?: boolean;
+  },
+): Promise<InsertIncomingInvoiceCoreResult> {
+  const existingInvoices = await ctx.db
+    .query("incomingInvoices")
+    .withIndex("by_user_and_month", (q) =>
+      q.eq("userId", userId).eq("monthKey", args.monthKey),
+    )
+    .collect();
+
+  const duplicateSource = args.fileHash
+    ? existingInvoices.find(
+        (invoice) => invoice.fileHash && invoice.fileHash === args.fileHash,
+      )
+    : null;
+
+  if (duplicateSource && args.rejectDuplicate) {
+    return {
+      status: "duplicate",
+      duplicateInvoiceId: duplicateSource.invoiceId,
+      duplicateStorageId: duplicateSource.storageId,
+    };
+  }
+
+  const uploadedAt = Date.now();
+  const invoiceId = generateInvoiceId();
+  const storedId = duplicateSource?.storageId ?? args.storageId;
+
+  await ctx.db.insert("incomingInvoices", {
+    userId,
+    monthKey: args.monthKey,
+    invoiceId,
+    storageId: storedId,
+    fileName: args.fileName,
+    name: getFileNameWithoutExtension(args.fileName),
+    fileHash: args.fileHash,
+    isDuplicate: Boolean(duplicateSource),
+    duplicateOfStorageId: duplicateSource?.storageId,
+    uploadedAt,
+    analysis: duplicateSource
+      ? duplicateSource.analysis
+      : createEmptyAnalysis(),
+    parsing: duplicateSource ? duplicateSource.parsing : createEmptyParsing(),
+  });
+
+  if (duplicateSource && duplicateSource.storageId !== args.storageId) {
+    await safeDeleteStorage(ctx, args.storageId);
+  }
+
+  if (!duplicateSource) {
+    await ctx.scheduler.runAfter(0, internal.invoiceAnalysis.analyzeInvoice, {
+      monthKey: args.monthKey,
+      storageId: args.storageId,
+      userId,
+    });
+
+    await ctx.scheduler.runAfter(0, internal.invoiceParsing.parseInvoice, {
+      monthKey: args.monthKey,
+      storageId: args.storageId,
+      userId,
+    });
+  }
+
+  return {
+    status: "created",
+    invoiceId,
+    storageId: storedId,
+    isDuplicate: Boolean(duplicateSource),
+    duplicateOfStorageId: duplicateSource?.storageId ?? null,
+  };
+}
+
 export const addIncomingInvoice = mutation({
   args: {
     monthKey: v.string(),
@@ -171,59 +265,119 @@ export const addIncomingInvoice = mutation({
   },
   handler: async (ctx, args) => {
     const userId = await requireNonAnonymousUser(ctx);
-
-    const existingInvoices = await ctx.db
-      .query("incomingInvoices")
-      .withIndex("by_user_and_month", (q) =>
-        q.eq("userId", userId).eq("monthKey", args.monthKey),
-      )
-      .collect();
-
-    const duplicateSource = args.fileHash
-      ? existingInvoices.find(
-          (invoice) => invoice.fileHash && invoice.fileHash === args.fileHash,
-        )
-      : null;
-
-    const uploadedAt = Date.now();
-    const invoiceId = generateInvoiceId();
-
-    await ctx.db.insert("incomingInvoices", {
-      userId,
-      monthKey: args.monthKey,
-      invoiceId,
-      storageId: duplicateSource?.storageId ?? args.storageId,
-      fileName: args.fileName,
-      name: getFileNameWithoutExtension(args.fileName),
-      fileHash: args.fileHash,
-      isDuplicate: Boolean(duplicateSource),
-      duplicateOfStorageId: duplicateSource?.storageId,
-      uploadedAt,
-      analysis: duplicateSource
-        ? duplicateSource.analysis
-        : createEmptyAnalysis(),
-      parsing: duplicateSource ? duplicateSource.parsing : createEmptyParsing(),
-    });
-
-    if (duplicateSource && duplicateSource.storageId !== args.storageId) {
-      await safeDeleteStorage(ctx, args.storageId);
-    }
-
-    if (!duplicateSource) {
-      await ctx.scheduler.runAfter(0, internal.invoiceAnalysis.analyzeInvoice, {
-        monthKey: args.monthKey,
-        storageId: args.storageId,
-        userId,
-      });
-
-      await ctx.scheduler.runAfter(0, internal.invoiceParsing.parseInvoice, {
-        monthKey: args.monthKey,
-        storageId: args.storageId,
-        userId,
-      });
-    }
+    await insertIncomingInvoiceCore(ctx, userId, args);
   },
 });
+
+export type InsertStatementCoreResult =
+  | {
+      status: "duplicate";
+      duplicateStatementId: string;
+      duplicateStorageId: Id<"_storage">;
+    }
+  | {
+      status: "created";
+      statementId: string;
+      storageId: Id<"_storage">;
+      isDuplicate: boolean;
+      duplicateOfStorageId: Id<"_storage"> | null;
+    };
+
+export async function insertStatementCore(
+  ctx: MutationCtx,
+  userId: Id<"users">,
+  args: {
+    monthKey: string;
+    storageId: Id<"_storage">;
+    fileName: string;
+    fileType: "pdf" | "csv";
+    csvContent?: string;
+    parsedTransactions?: Doc<"statementTransactions">["transaction"][];
+    fileHash?: string;
+    rejectDuplicate?: boolean;
+  },
+): Promise<InsertStatementCoreResult> {
+  const duplicateSource = args.fileHash
+    ? await ctx.db
+        .query("statements")
+        .withIndex("by_user_month_and_file_hash", (q) =>
+          q
+            .eq("userId", userId)
+            .eq("monthKey", args.monthKey)
+            .eq("fileHash", args.fileHash),
+        )
+        .first()
+    : null;
+
+  if (duplicateSource && args.rejectDuplicate) {
+    return {
+      status: "duplicate",
+      duplicateStatementId: duplicateSource.statementId,
+      duplicateStorageId: duplicateSource.storageId,
+    };
+  }
+
+  let parsedTransactions: Doc<"statementTransactions">["transaction"][];
+  if (args.parsedTransactions !== undefined) {
+    parsedTransactions = args.parsedTransactions;
+  } else {
+    try {
+      parsedTransactions =
+        args.fileType === "csv" && args.csvContent
+          ? parseCsvTransactions(args.csvContent)
+          : [];
+    } catch (error) {
+      await safeDeleteStorage(ctx, args.storageId);
+      throw error;
+    }
+  }
+
+  const uploadedAt = Date.now();
+  const statementId = generateStatementId();
+  const duplicateTransactions = duplicateSource
+    ? (
+        await listStatementTransactionsByStatementId(
+          ctx,
+          duplicateSource.statementId,
+        )
+      ).map((row) => row.transaction)
+    : undefined;
+  const statementTransactions = duplicateTransactions ?? parsedTransactions;
+  const storedId = duplicateSource?.storageId ?? args.storageId;
+
+  await ctx.db.insert("statements", {
+    userId,
+    monthKey: args.monthKey,
+    statementId,
+    storageId: storedId,
+    fileName: args.fileName,
+    fileType: args.fileType,
+    fileHash: args.fileHash,
+    isDuplicate: Boolean(duplicateSource),
+    duplicateOfStorageId: duplicateSource?.storageId,
+    uploadedAt,
+  });
+
+  await insertStatementTransactions(
+    ctx,
+    userId,
+    args.monthKey,
+    statementId,
+    statementTransactions,
+  );
+
+  if (duplicateSource && duplicateSource.storageId !== args.storageId) {
+    await safeDeleteStorage(ctx, args.storageId);
+  }
+
+  return {
+    status: "created",
+    statementId,
+    storageId: storedId,
+    isDuplicate: Boolean(duplicateSource),
+    duplicateOfStorageId: duplicateSource?.storageId ?? null,
+  };
+}
 
 export const addStatement = mutation({
   args: {
@@ -236,70 +390,13 @@ export const addStatement = mutation({
   },
   handler: async (ctx, args) => {
     const userId = await requireNonAnonymousUser(ctx);
-
-    let parsedTransactions: Doc<"statementTransactions">["transaction"][];
-    try {
-      parsedTransactions =
-        args.fileType === "csv" && args.csvContent
-          ? parseCsvTransactions(args.csvContent)
-          : [];
-    } catch (error) {
-      await safeDeleteStorage(ctx, args.storageId);
-      throw error;
+    const result = await insertStatementCore(ctx, userId, args);
+    if (result.status !== "created") {
+      throw new Error("Unexpected duplicate rejection in web addStatement");
     }
-
-    const duplicateSource = args.fileHash
-      ? await ctx.db
-          .query("statements")
-          .withIndex("by_user_month_and_file_hash", (q) =>
-            q
-              .eq("userId", userId)
-              .eq("monthKey", args.monthKey)
-              .eq("fileHash", args.fileHash),
-          )
-          .first()
-      : null;
-
-    const uploadedAt = Date.now();
-    const statementId = generateStatementId();
-    const duplicateTransactions = duplicateSource
-      ? (
-          await listStatementTransactionsByStatementId(
-            ctx,
-            duplicateSource.statementId,
-          )
-        ).map((row) => row.transaction)
-      : undefined;
-    const statementTransactions = duplicateTransactions ?? parsedTransactions;
-
-    await ctx.db.insert("statements", {
-      userId,
-      monthKey: args.monthKey,
-      statementId,
-      storageId: duplicateSource?.storageId ?? args.storageId,
-      fileName: args.fileName,
-      fileType: args.fileType,
-      fileHash: args.fileHash,
-      isDuplicate: Boolean(duplicateSource),
-      duplicateOfStorageId: duplicateSource?.storageId,
-      uploadedAt,
-    });
-
-    await insertStatementTransactions(
-      ctx,
-      userId,
-      args.monthKey,
-      statementId,
-      statementTransactions,
-    );
-
-    if (duplicateSource && duplicateSource.storageId !== args.storageId) {
-      await safeDeleteStorage(ctx, args.storageId);
-    }
-
     return {
-      isDuplicate: Boolean(duplicateSource),
-      duplicateOfStorageId: duplicateSource?.storageId ?? null,
+      isDuplicate: result.isDuplicate,
+      duplicateOfStorageId: result.duplicateOfStorageId,
     };
   },
 });
@@ -453,6 +550,36 @@ export const updateInvoiceAnalysis = internalMutation({
   },
 });
 
+export async function updateInvoiceNameCore(
+  ctx: MutationCtx,
+  userId: Id<"users">,
+  args: {
+    monthKey: string;
+    invoiceId?: string;
+    storageId: Id<"_storage">;
+    uploadedAt?: number;
+    name: string;
+  },
+) {
+  const invoice = await findNormalizedInvoiceByMatch(
+    ctx,
+    userId,
+    args.monthKey,
+    args,
+  );
+
+  if (!invoice) {
+    return null;
+  }
+
+  await ctx.db.patch(invoice._id, { name: args.name });
+  return {
+    invoiceId: invoice.invoiceId,
+    storageId: invoice.storageId,
+    name: args.name,
+  };
+}
+
 export const updateInvoiceName = mutation({
   args: {
     monthKey: v.string(),
@@ -467,18 +594,10 @@ export const updateInvoiceName = mutation({
       throw new Error("Not authenticated");
     }
 
-    const invoice = await findNormalizedInvoiceByMatch(
-      ctx,
-      userId,
-      args.monthKey,
-      args,
-    );
-
-    if (!invoice) {
+    const updated = await updateInvoiceNameCore(ctx, userId, args);
+    if (!updated) {
       throw new Error("Invoice not found");
     }
-
-    await ctx.db.patch(invoice._id, { name: args.name });
   },
 });
 
@@ -655,6 +774,68 @@ export const bindTransactionToInvoice = mutation({
  * single pass so the bulk auto-matcher does not fan out N round trips with N
  * partial-failure points.
  */
+export async function applyTransactionInvoiceBindingsCore(
+  ctx: MutationCtx,
+  userId: Id<"users">,
+  args: {
+    monthKey: string;
+    bindings: Array<{
+      transactionId: string;
+      invoiceStorageId: Id<"_storage">;
+    }>;
+  },
+): Promise<number> {
+  // Defensive: keep the first pair for any transaction or invoice that shows
+  // up twice so a malformed request cannot break the 1:1 invariant.
+  const claimedTransactionIds = new Set<string>();
+  const claimedInvoiceStorageIds = new Set<string>();
+  const bindings = args.bindings.filter((binding) => {
+    if (
+      claimedTransactionIds.has(binding.transactionId) ||
+      claimedInvoiceStorageIds.has(binding.invoiceStorageId)
+    ) {
+      return false;
+    }
+    claimedTransactionIds.add(binding.transactionId);
+    claimedInvoiceStorageIds.add(binding.invoiceStorageId);
+    return true;
+  });
+
+  if (bindings.length === 0) {
+    return 0;
+  }
+
+  const existingBindings = await ctx.db
+    .query("transactionInvoiceBindings")
+    .withIndex("by_user_and_month", (q) =>
+      q.eq("userId", userId).eq("monthKey", args.monthKey),
+    )
+    .collect();
+
+  for (const binding of existingBindings) {
+    if (
+      claimedTransactionIds.has(binding.transactionId) ||
+      (binding.invoiceStorageId !== null &&
+        claimedInvoiceStorageIds.has(binding.invoiceStorageId))
+    ) {
+      await ctx.db.delete(binding._id);
+    }
+  }
+
+  const boundAt = Date.now();
+  for (const binding of bindings) {
+    await ctx.db.insert("transactionInvoiceBindings", {
+      userId,
+      monthKey: args.monthKey,
+      transactionId: binding.transactionId,
+      invoiceStorageId: binding.invoiceStorageId,
+      boundAt,
+    });
+  }
+
+  return bindings.length;
+}
+
 export const bindTransactionsToInvoices = mutation({
   args: {
     monthKey: v.string(),
@@ -671,54 +852,6 @@ export const bindTransactionsToInvoices = mutation({
       throw new Error("Not authenticated");
     }
 
-    // Defensive: keep the first pair for any transaction or invoice that shows
-    // up twice so a malformed request cannot break the 1:1 invariant.
-    const claimedTransactionIds = new Set<string>();
-    const claimedInvoiceStorageIds = new Set<string>();
-    const bindings = args.bindings.filter((binding) => {
-      if (
-        claimedTransactionIds.has(binding.transactionId) ||
-        claimedInvoiceStorageIds.has(binding.invoiceStorageId)
-      ) {
-        return false;
-      }
-      claimedTransactionIds.add(binding.transactionId);
-      claimedInvoiceStorageIds.add(binding.invoiceStorageId);
-      return true;
-    });
-
-    if (bindings.length === 0) {
-      return 0;
-    }
-
-    const existingBindings = await ctx.db
-      .query("transactionInvoiceBindings")
-      .withIndex("by_user_and_month", (q) =>
-        q.eq("userId", userId).eq("monthKey", args.monthKey),
-      )
-      .collect();
-
-    for (const binding of existingBindings) {
-      if (
-        claimedTransactionIds.has(binding.transactionId) ||
-        (binding.invoiceStorageId !== null &&
-          claimedInvoiceStorageIds.has(binding.invoiceStorageId))
-      ) {
-        await ctx.db.delete(binding._id);
-      }
-    }
-
-    const boundAt = Date.now();
-    for (const binding of bindings) {
-      await ctx.db.insert("transactionInvoiceBindings", {
-        userId,
-        monthKey: args.monthKey,
-        transactionId: binding.transactionId,
-        invoiceStorageId: binding.invoiceStorageId,
-        boundAt,
-      });
-    }
-
-    return bindings.length;
+    return await applyTransactionInvoiceBindingsCore(ctx, userId, args);
   },
 });
