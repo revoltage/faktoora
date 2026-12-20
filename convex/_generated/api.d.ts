@@ -8,6 +8,7 @@
  * @module
  */
 
+import type * as agentApi from "../agentApi.js";
 import type * as auth from "../auth.js";
 import type * as crons from "../crons.js";
 import type * as featureFlags from "../featureFlags.js";
@@ -19,6 +20,7 @@ import type * as invoices from "../invoices.js";
 import type * as legacyFieldCleanup from "../legacyFieldCleanup.js";
 import type * as lib_fileType from "../lib/fileType.js";
 import type * as lib_pdfParser from "../lib/pdfParser.js";
+import type * as lib_transactionNeedsInvoice from "../lib/transactionNeedsInvoice.js";
 import type * as manualTransactions from "../manualTransactions.js";
 import type * as monthData from "../monthData.js";
 import type * as monthShift from "../monthShift.js";
@@ -35,6 +37,7 @@ import type {
 } from "convex/server";
 
 declare const fullApi: ApiFromModules<{
+  agentApi: typeof agentApi;
   auth: typeof auth;
   crons: typeof crons;
   featureFlags: typeof featureFlags;
@@ -46,6 +49,7 @@ declare const fullApi: ApiFromModules<{
   legacyFieldCleanup: typeof legacyFieldCleanup;
   "lib/fileType": typeof lib_fileType;
   "lib/pdfParser": typeof lib_pdfParser;
+  "lib/transactionNeedsInvoice": typeof lib_transactionNeedsInvoice;
   manualTransactions: typeof manualTransactions;
   monthData: typeof monthData;
   monthShift: typeof monthShift;
